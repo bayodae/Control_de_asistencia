@@ -1,0 +1,271 @@
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+      - feature/*
+
+variables:
+  CI: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+  buildConfiguration: Release
+  dotnetSdkVersion: 10.0.x
+  nodeVersion: 22.x
+  apiProject: src/Sicad.Api/Sicad.Api.csproj
+  frontendDirectory: src/sicad-web
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  - stage: Validate
+    displayName: Validate source
+    jobs:
+      - job: SecretScan
+        displayName: Basic secret scan
+        steps:
+          - checkout: self
+            fetchDepth: 1
+
+          - bash: |
+              set -euo pipefail
+              pattern='-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|postgres(ql)?://[^[:space:]]+:[^@[:space:]]+@|Password=[^;"[:space:]]{8,}|JWT(_|__)?KEY[[:space:]]*[:=][[:space:]]*"?[^"[:space:]]{16,}|_authToken[[:space:]]*=[[:space:]]*[^$<{[:space:]]{8,}|"(Password|Secret|ApiKey|SigningKey)"[[:space:]]*:[[:space:]]*"[^"]{8,}"'
+              git_status=0
+              raw_matches="$(git grep -InEi -e "$pattern" -- . \
+                ':(exclude)mockups/**')" || git_status=$?
+
+              if [ "$git_status" -gt 1 ]; then
+                echo "Secret scan failed while reading tracked files (git grep exit $git_status)."
+                exit "$git_status"
+              fi
+
+              matches=""
+              if [ "$git_status" -eq 0 ]; then
+                without_scanner_pattern="$(printf '%s\n' "$raw_matches" \
+                  | sed -E '/^azure-pipelines\.yml:[0-9]+:[[:space:]]*pattern=/d')"
+                filter_status=0
+                filtered_matches="$(printf '%s\n' "$without_scanner_pattern" \
+                  | grep -Eiv '\$\{[A-Z0-9_]+(:[^}]*)?\}|<[^>]+>|replace[-_]?with|change[-_]?me|example\.invalid')" \
+                  || filter_status=$?
+
+                if [ "$filter_status" -gt 1 ]; then
+                  echo "Secret scan failed while applying its allowlist (grep exit $filter_status)."
+                  exit "$filter_status"
+                fi
+
+                if [ "$filter_status" -eq 0 ]; then
+                  matches="$(printf '%s\n' "$filtered_matches" | cut -d: -f1 | sort -u)"
+                fi
+              fi
+
+              if [ -n "$matches" ]; then
+                echo "Potential secrets were found in tracked files:"
+                printf '%s\n' "$matches"
+                exit 1
+              fi
+
+              echo "No potential secrets found in tracked source files."
+            displayName: Scan tracked files without printing values
+
+      - job: Compose
+        displayName: Validate Docker Compose
+        steps:
+          - checkout: self
+          - bash: docker compose --env-file .env.example config --quiet
+            displayName: Parse docker-compose.yml
+
+  - stage: BuildAndTest
+    displayName: Build and test
+    dependsOn: Validate
+    jobs:
+      - job: Backend
+        displayName: Backend (.NET 10)
+        steps:
+          - checkout: self
+
+          - task: UseDotNet@2
+            displayName: Install .NET SDK
+            inputs:
+              packageType: sdk
+              version: $(dotnetSdkVersion)
+
+          - bash: dotnet restore "$(apiProject)"
+            displayName: Restore API
+
+          - bash: dotnet build "$(apiProject)" --configuration "$(buildConfiguration)" --no-restore
+            displayName: Build API
+
+          - bash: |
+              set -euo pipefail
+              dotnet tool restore
+              dotnet ef migrations has-pending-model-changes \
+                --project "$(apiProject)" \
+                --startup-project "$(apiProject)" \
+                --configuration "$(buildConfiguration)" \
+                --no-build
+            displayName: Verify EF Core migration is current
+            env:
+              ConnectionStrings__DefaultConnection: Host=localhost;Database=sicad_model_check;Username=sicad_model_check
+
+          - bash: |
+              set -euo pipefail
+              mapfile -d '' projects < <(find tests -name '*.csproj' -print0 | sort -z)
+              if [ "${#projects[@]}" -eq 0 ]; then
+                echo "No backend test projects were found under tests/."
+                exit 1
+              fi
+
+              for project in "${projects[@]}"; do
+                dotnet restore "$project"
+                dotnet test "$project" \
+                  --configuration "$(buildConfiguration)" \
+                  --no-restore \
+                  --logger "trx" \
+                  --collect "XPlat Code Coverage" \
+                  --results-directory "$(Agent.TempDirectory)/test-results"
+              done
+            displayName: Restore and run backend tests
+
+          - task: PublishTestResults@2
+            displayName: Publish backend test results
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: VSTest
+              testResultsFiles: '$(Agent.TempDirectory)/test-results/**/*.trx'
+              failTaskOnFailedTests: true
+
+          - bash: |
+              dotnet publish "$(apiProject)" \
+                --configuration "$(buildConfiguration)" \
+                --no-restore \
+                --output "$(Build.ArtifactStagingDirectory)/api"
+            displayName: Publish API
+
+          - task: PublishPipelineArtifact@1
+            displayName: Publish API artifact
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/api'
+              artifact: api
+
+      - job: Frontend
+        displayName: Frontend (React)
+        steps:
+          - checkout: self
+
+          - task: NodeTool@0
+            displayName: Install Node.js
+            inputs:
+              versionSpec: $(nodeVersion)
+
+          - task: Cache@2
+            displayName: Cache npm packages
+            inputs:
+              key: 'npm | "$(Agent.OS)" | $(frontendDirectory)/package-lock.json'
+              restoreKeys: |
+                npm | "$(Agent.OS)"
+              path: $(Pipeline.Workspace)/.npm
+
+          - bash: npm ci --cache "$(Pipeline.Workspace)/.npm" --prefer-offline
+            workingDirectory: $(frontendDirectory)
+            displayName: Install frontend dependencies
+
+          - bash: npm run lint
+            workingDirectory: $(frontendDirectory)
+            displayName: Lint frontend
+
+          - bash: npm audit --audit-level=high
+            workingDirectory: $(frontendDirectory)
+            displayName: Audit frontend dependencies
+
+          - bash: npm run test:coverage
+            workingDirectory: $(frontendDirectory)
+            displayName: Test frontend
+
+          - bash: npm run build
+            workingDirectory: $(frontendDirectory)
+            displayName: Build frontend
+
+          - task: PublishPipelineArtifact@1
+            displayName: Publish frontend artifact
+            inputs:
+              targetPath: '$(frontendDirectory)/dist'
+              artifact: web
+
+      - job: Containers
+        displayName: Build and smoke container images
+        dependsOn:
+          - Backend
+          - Frontend
+        steps:
+          - checkout: self
+
+          - bash: |
+              set -euo pipefail
+
+              run_id="${BUILD_BUILDID:-$RANDOM}"
+              run_id="${run_id//[^a-zA-Z0-9_-]/_}"
+              random_suffix="$(openssl rand -hex 16)"
+
+              export COMPOSE_PROJECT_NAME="sicad_ci_${run_id}"
+              export POSTGRES_DB=sicad_ci
+              export POSTGRES_USER=sicad_ci
+              export POSTGRES_PASSWORD="Ci-db-${random_suffix}"
+              export POSTGRES_HOST_PORT=15432
+              export API_HOST_PORT=18080
+              export WEB_HOST_PORT=15173
+              export ASPNETCORE_ENVIRONMENT=Development
+              export ALLOWED_HOSTS='localhost;127.0.0.1'
+              export JWT_ISSUER=SICAD.CI
+              export JWT_AUDIENCE=SICAD.Web.CI
+              export JWT_KEY="$(openssl rand -hex 32)"
+              export SEED_ADMIN_EMAIL=admin-ci@example.com
+              export SEED_ADMIN_USERNAME=ci-admin
+              export SEED_ADMIN_PASSWORD="Ci-${random_suffix}-aA1!"
+              export VITE_API_URL=/api
+
+              cleanup() {
+                status=$?
+                trap - EXIT
+                if [ "$status" -ne 0 ]; then
+                  docker compose --env-file .env.example ps || true
+                  docker compose --env-file .env.example logs --no-color --tail 200 postgres api web || true
+                fi
+                docker compose --env-file .env.example down --volumes --remove-orphans --rmi local || true
+                exit "$status"
+              }
+              trap cleanup EXIT
+
+              docker compose --env-file .env.example build api web
+              docker compose --env-file .env.example up --detach --wait --wait-timeout 180 postgres api web
+              docker compose --env-file .env.example exec -T web nginx -t
+
+              login_response="$(curl --fail-with-body --silent --show-error \
+                --retry 5 --retry-all-errors --retry-delay 2 \
+                --header 'Content-Type: application/json' \
+                --data "{\"usuarioOEmail\":\"${SEED_ADMIN_USERNAME}\",\"password\":\"${SEED_ADMIN_PASSWORD}\"}" \
+                "http://127.0.0.1:${WEB_HOST_PORT}/api/auth/login")"
+
+              token="$(LOGIN_RESPONSE="$login_response" python3 -c \
+                'import json, os; payload = json.loads(os.environ["LOGIN_RESPONSE"]); token = payload.get("token"); assert isinstance(token, str) and token; print(token)')"
+
+              endpoints=(
+                '/api/auth/me'
+                '/api/dashboard/resumen'
+                '/api/usuarios?pageSize=1'
+                '/api/usuarios/opciones?pageSize=1'
+                '/api/docentes?pageSize=1'
+                '/api/cursos?pageSize=1'
+                '/api/aulas?pageSize=1'
+                '/api/grupos?pageSize=1'
+                '/api/secciones?pageSize=1'
+                '/api/asistencias?pageSize=1'
+                '/api/alertas?pageSize=1'
+              )
+              for endpoint in "${endpoints[@]}"; do
+                curl --fail-with-body --silent --show-error \
+                  --header "Authorization: Bearer ${token}" \
+                  "http://127.0.0.1:${WEB_HOST_PORT}${endpoint}" \
+                  > /dev/null
+              done
+            displayName: Build images and smoke the full stack

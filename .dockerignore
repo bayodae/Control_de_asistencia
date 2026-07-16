@@ -1,0 +1,18 @@
+# The API image is built from the repository root but needs only these files.
+**
+!global.json
+!Directory.Build.props
+!src/
+!src/Sicad.Api/
+!src/Sicad.Api/**
+
+# Never send local output or secrets even when nested below the included tree.
+**/[Bb]in/
+**/[Oo]bj/
+**/[Tt]est[Rr]esults/
+**/.env
+**/.env.*
+**/*.pfx
+**/*.p12
+**/*.pem
+**/*.key

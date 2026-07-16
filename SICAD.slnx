@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Sicad.Api/Sicad.Api.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Sicad.Api.IntegrationTests/Sicad.Api.IntegrationTests.csproj" />
+    <Project Path="tests/Sicad.Api.UnitTests/Sicad.Api.UnitTests.csproj" />
+  </Folder>
+</Solution>
